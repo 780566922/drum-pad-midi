@@ -17,7 +17,12 @@ import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -38,6 +43,10 @@ public class RtpMidi {
     private static final String TAG = "PadMidi";
     public static final int DEFAULT_PORT = 5004;
     private static final byte[] SESSION_NAME = "鼓垫 MIDI".getBytes(StandardCharsets.UTF_8);
+    /** 自动发现时优先连接的会话名关键词（命中任意一个即视为「自家电脑桥」） */
+    private static final String[] PREFERRED_KEYWORDS = {"罗乐松萌", "mac", "平板", "鼓垫", "padbridge", "padmidi"};
+    /** 名字里带这些的通常是手机/平板自己广播的僵尸会话，不作为电脑候选 */
+    private static final String[] IGNORE_KEYWORDS = {"iphone", "ipad", "ipod"};
 
     public interface Listener {
         void onState(String text, boolean connected);
@@ -104,8 +113,25 @@ public class RtpMidi {
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener discoveryListener;
-    private final ArrayDeque<NsdServiceInfo> resolveQueue = new ArrayDeque<>();
+    private boolean discovering;
     private boolean resolving;
+    private final ArrayDeque<NsdServiceInfo> resolveQueue = new ArrayDeque<>();
+    private final Set<String> resolvedNames = new HashSet<>();
+
+    /** 自动发现到的候选电脑会话（只在主线程读写） */
+    private static final class Candidate {
+        String name = "";
+        InetAddress host;
+        int port;
+        int failures;
+        long lastFailAt;
+    }
+    private final List<Candidate> candidates = new ArrayList<>();
+    /** 当前连接目标是自动发现选出来的 */
+    private volatile boolean autoTarget;
+    private volatile int targetScore;
+    private long lastDiscoveryAt;
+    private boolean watchdogPosted;
 
     public RtpMidi(Context context) {
         ctx = context.getApplicationContext();
@@ -130,12 +156,24 @@ public class RtpMidi {
         state = S_IDLE;
         stateSnapshot = S_IDLE;
         connected = false;
+        // 每次开启都重新走自动搜索（除非又手动指定 IP）
+        manualMode = false;
+        autoTarget = false;
+        targetAddr = null;
+        targetPort = DEFAULT_PORT;
+        targetLabel = "";
+        targetScore = 0;
+        candidates.clear();
+        resolveQueue.clear();
+        resolvedNames.clear();
+        resolving = false;
         thread = new Thread(this::loop, "PadMidiRtp");
         thread.start();
         senderThread = new Thread(this::senderLoop, "PadMidiRtpTx");
         senderThread.start();
         acquireMulticastLock();
         startDiscovery();
+        scheduleWatchdog();
         setStatus("正在搜索电脑上的 MIDI 网络会话…", false);
     }
 
@@ -145,6 +183,8 @@ public class RtpMidi {
         running = false;
         outQueue.clear();
         stopDiscovery();
+        main.removeCallbacks(watchdog);
+        watchdogPosted = false;
         Thread t = thread;
         thread = null;
         if (t != null) {
@@ -285,6 +325,7 @@ public class RtpMidi {
                     resetSession();
                     lastAttemptAt = now;
                     setStatus("未连接：等待电脑开启 MIDI 网络会话", false);
+                    main.post(this::onTargetFailed);
                 } else if (now - lastInviteAt >= 500) {
                     lastInviteAt = now;
                     if (state == S_INVITING_CTRL) {
@@ -299,13 +340,16 @@ public class RtpMidi {
                     resetSession();
                     lastAttemptAt = now;
                     setStatus("未连接：握手超时，等待重试", false);
+                    main.post(this::onTargetFailed);
                 }
                 break;
             case S_CONNECTED:
-                if (now - lastRxAt > 60000) {
+                // 本端每秒发一次 sync，电脑活着就会回 CK；8 秒没收到任何包判定断线（电脑重启/睡眠/桥退出）
+                if (now - lastRxAt > (initiator ? 8000 : 60000)) {
                     resetSession();
                     lastAttemptAt = now;
                     setStatus("连接超时，等待重新连接…", false);
+                    main.post(this::onTargetFailed);
                 } else if (initiator && now - lastSyncAt > 1000) {
                     lastSyncAt = now;
                     sendSync(0, clockNow(), 0, 0);
@@ -339,7 +383,9 @@ public class RtpMidi {
         lastInviteAt = 0;
         lastAttemptAt = now;
         if (initiator) lastSyncAt = 0;
+        if (autoTarget && !peerName.isEmpty()) targetScore = scoreName(peerName);
         setStatus("已连接：" + dispName(), true);
+        main.post(this::onConnectedSelect);
     }
 
     private void resetSession() {
@@ -429,6 +475,7 @@ public class RtpMidi {
                     resetSession();
                     lastAttemptAt = now;
                     setStatus("电脑拒绝了连接", false);
+                    main.post(this::onTargetFailed);
                 }
             } else if (c0 == 'B' && c1 == 'Y') {                // 结束会话
                 if (state != S_IDLE && (peerAddr == null || src.equals(peerAddr))) {
@@ -594,8 +641,23 @@ public class RtpMidi {
 
     // ======================= 局域网发现（NSD / Bonjour） =======================
 
+    /** 给会话名打分：命中电脑桥关键词 +10，名字像手机/平板僵尸会话 -5，其余 1 */
+    private static int scoreName(String name) {
+        if (name == null) return 1;
+        String n = name.toLowerCase(Locale.ROOT);
+        int score = 1;
+        for (String k : IGNORE_KEYWORDS) {
+            if (n.contains(k)) { score -= 5; break; }
+        }
+        for (String k : PREFERRED_KEYWORDS) {
+            if (n.contains(k)) { score += 10; break; }
+        }
+        return score;
+    }
+
     private void startDiscovery() {
-        if (nsdManager == null) return;
+        if (nsdManager == null || discovering) return;
+        lastDiscoveryAt = SystemClock.elapsedRealtime();
         discoveryListener = new NsdManager.DiscoveryListener() {
             @Override
             public void onDiscoveryStarted(String serviceType) {
@@ -604,39 +666,43 @@ public class RtpMidi {
 
             @Override
             public void onServiceFound(NsdServiceInfo info) {
-                main.post(() -> {
-                    resolveQueue.add(info);
-                    nextResolve();
-                });
+                // 可在任意线程回调，交给主线程串行解析
+                main.post(() -> resolveIfNeeded(info));
             }
 
             @Override
             public void onServiceLost(NsdServiceInfo info) {
+                main.post(() -> onCandidateLost(info));
             }
 
             @Override
             public void onDiscoveryStopped(String serviceType) {
+                discovering = false;
             }
 
             @Override
             public void onStartDiscoveryFailed(String serviceType, int errorCode) {
-                setStatus("搜索失败（" + errorCode + "）· 长按 Wi-Fi MIDI 可手动填电脑 IP", false);
+                discovering = false;
+                Log.w(TAG, "nsd discovery failed: " + errorCode);
+                setStatus("搜索失败（" + errorCode + "），稍后自动重试…", false);
             }
 
             @Override
             public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                discovering = false;
             }
         };
         try {
             nsdManager.discoverServices("_apple-midi._udp", NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            discovering = true;
         } catch (Exception e) {
+            discovering = false;
             Log.w(TAG, "nsd start failed", e);
         }
     }
 
     private void stopDiscovery() {
-        resolveQueue.clear();
-        resolving = false;
+        discovering = false;
         NsdManager.DiscoveryListener l = discoveryListener;
         discoveryListener = null;
         if (l != null && nsdManager != null) {
@@ -645,6 +711,22 @@ public class RtpMidi {
             } catch (Exception ignored) {
             }
         }
+        candidates.clear();
+        resolveQueue.clear();
+        resolvedNames.clear();
+        resolving = false;
+    }
+
+    /** 主线程：把服务放进解析队列（同名去重），串行解析 */
+    private void resolveIfNeeded(NsdServiceInfo si) {
+        if (!running || nsdManager == null || si == null) return;
+        String name = si.getServiceName() == null ? "" : si.getServiceName();
+        if (resolvedNames.contains(name)) return;     // 这个会话已经解析过
+        for (NsdServiceInfo q : resolveQueue) {
+            if (name.equals(q.getServiceName())) return;
+        }
+        resolveQueue.add(si);
+        nextResolve();
     }
 
     private void nextResolve() {
@@ -657,7 +739,7 @@ public class RtpMidi {
                 public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
                     Log.w(TAG, "nsd resolve failed: " + errorCode + " " + serviceInfo.getServiceName());
                     resolving = false;
-                    main.post(RtpMidi.this::nextResolve);
+                    nextResolve();
                 }
 
                 @Override
@@ -666,23 +748,175 @@ public class RtpMidi {
                     InetAddress host = serviceInfo.getHost();
                     int port = serviceInfo.getPort();
                     String name = serviceInfo.getServiceName();
-                    Log.i(TAG, "nsd resolved: " + name + " -> " + host + ":" + port);
-                    if (manualMode) {
-                        main.post(RtpMidi.this::nextResolve);
-                        return;
+                    if (host != null && port > 0 && name != null) {
+                        Log.i(TAG, "nsd resolved: " + name + " -> " + host + ":" + port);
+                        resolvedNames.add(name);
+                        upsertCandidate(name, host, port);
+                        selectAutoTarget();
                     }
-                    if (host != null && port > 0 && running) {
-                        targetAddr = host;
-                        targetPort = port;
-                        targetLabel = name == null ? "" : name;
-                        lastAttemptAt = 0;
-                    }
-                    main.post(RtpMidi.this::nextResolve);
+                    nextResolve();
                 }
             });
         } catch (Exception e) {
             resolving = false;
             Log.w(TAG, "nsd resolve error", e);
+        }
+    }
+
+    private void upsertCandidate(String name, InetAddress host, int port) {
+        for (Candidate c : candidates) {
+            if (c.host.equals(host) && c.port == port) {
+                if (name != null && !name.isEmpty() && !name.equals(c.name)) {
+                    c.name = name;
+                    c.failures = 0;    // 会话名变了（比如从 iPhone 变成 Mac 桥），重新给机会
+                }
+                return;
+            }
+        }
+        Candidate c = new Candidate();
+        c.name = name == null ? "" : name;
+        c.host = host;
+        c.port = port;
+        candidates.add(c);
+    }
+
+    private void onCandidateLost(NsdServiceInfo info) {
+        if (!running) return;
+        String name = info.getServiceName();
+        resolvedNames.remove(name == null ? "" : name);
+        // ServiceLost 里通常拿不到地址，按名字移除同名候选
+        for (int i = candidates.size() - 1; i >= 0; i--) {
+            Candidate c = candidates.get(i);
+            if (c.name.equals(name)) {
+                if (targetAddr != null && targetAddr.equals(c.host) && targetPort == c.port
+                        && stateSnapshot != S_CONNECTED) {
+                    targetAddr = null;
+                }
+                candidates.remove(i);
+            }
+        }
+        selectAutoTarget();
+    }
+
+    private boolean sameTarget(Candidate c) {
+        return targetAddr != null && targetAddr.equals(c.host) && targetPort == c.port;
+    }
+
+    private long cooldownFor(Candidate c, long now) {
+        if (c.failures <= 0) return 0;
+        return Math.min(30000L, 6000L * c.failures);
+    }
+
+    /** 主线程：在候选里挑分数最高的（跳过手机僵尸会话和冷却中的失败候选），必要时切目标 */
+    private void selectAutoTarget() {
+        if (!running || manualMode) return;
+        long now = SystemClock.elapsedRealtime();
+        Candidate best = null;
+        int bestScore = -99;
+        for (Candidate c : candidates) {
+            if (c.host == null || c.port <= 0) continue;
+            int sc = scoreName(c.name);
+            if (sc <= 0) continue;                       // 手机/平板自己的僵尸会话，不连
+            if (c.failures > 0 && now - c.lastFailAt < cooldownFor(c, now)) continue;
+            if (sc > bestScore) {
+                bestScore = sc;
+                best = c;
+            }
+        }
+        if (best == null) return;
+
+        if (stateSnapshot == S_CONNECTED) {
+            // 已经连着：只有发现更优的会话（比如连着普通会话时 Mac 桥出现了）才切过去
+            if (bestScore > targetScore && !sameTarget(best)) switchTarget(best, bestScore);
+            return;
+        }
+        if (sameTarget(best)) {
+            // 正在连这个目标（或等待重试），不重复重置
+            if (autoTarget && bestScore > targetScore) targetScore = bestScore;
+            return;
+        }
+        // 正在连别的候选且对方分数更高才换：优先抢占更高分（自家桥优先）
+        if (targetAddr != null && autoTarget && stateSnapshot != S_IDLE && bestScore <= targetScore) return;
+        switchTarget(best, bestScore);
+    }
+
+    private void switchTarget(Candidate c, int sc) {
+        targetAddr = c.host;
+        targetPort = c.port;
+        targetLabel = c.name;
+        targetScore = sc;
+        autoTarget = true;
+        lastAttemptAt = 0;
+        pendingSwitch = true;
+        Log.i(TAG, "rtp auto target -> " + c.name + " " + c.host + ":" + c.port + " score=" + sc);
+    }
+
+    /** 主线程：自动选中的目标握手失败，记一次失败并尝试下一个候选 */
+    private void onTargetFailed() {
+        if (!autoTarget || targetAddr == null) return;
+        long now = SystemClock.elapsedRealtime();
+        for (Candidate c : candidates) {
+            if (c.host.equals(targetAddr) && c.port == targetPort) {
+                c.failures++;
+                c.lastFailAt = now;
+                break;
+            }
+        }
+        selectAutoTarget();
+    }
+
+    /** 主线程：刚连上，记一下对方的分数（如果是自动选的） */
+    private void onConnectedSelect() {
+        if (!autoTarget || peerAddr == null) return;
+        for (Candidate c : candidates) {
+            if (c.host.equals(peerAddr)) {
+                c.failures = 0;
+                targetScore = scoreName(c.name);
+                return;
+            }
+        }
+    }
+
+    private void scheduleWatchdog() {
+        if (watchdogPosted) return;
+        watchdogPosted = true;
+        main.postDelayed(watchdog, 15000);
+    }
+
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            watchdogPosted = false;
+            if (!running) return;
+            long now = SystemClock.elapsedRealtime();
+            if (!discovering && now - lastDiscoveryAt > 10000) {
+                // 系统把发现停了或失败了，重新发起
+                stopOnlyNsd();
+                startDiscovery();
+            } else if (candidates.isEmpty() && now - lastDiscoveryAt > 30000) {
+                resolvedNames.clear();
+                resolveQueue.clear();
+                stopOnlyNsd();
+                startDiscovery();
+            } else if (targetAddr == null && !manualMode) {
+                selectAutoTarget();
+            }
+            if (stateSnapshot == S_IDLE && targetAddr == null && !manualMode) {
+                setStatus("正在搜索电脑上的 MIDI 网络会话…", false);
+            }
+            scheduleWatchdog();
+        }
+    };
+
+    private void stopOnlyNsd() {
+        NsdManager.DiscoveryListener l = discoveryListener;
+        discoveryListener = null;
+        discovering = false;
+        if (l != null && nsdManager != null) {
+            try {
+                nsdManager.stopServiceDiscovery(l);
+            } catch (Exception ignored) {
+            }
         }
     }
 

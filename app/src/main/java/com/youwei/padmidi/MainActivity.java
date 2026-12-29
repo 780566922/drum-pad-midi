@@ -271,7 +271,7 @@ public class MainActivity extends Activity implements PadView.Listener, MidiOut.
         logText = new TextView(this);
         logText.setTextSize(13);
         logText.setTextColor(0xFF9E9E9E);
-        logText.setText("点鼓垫发声 · 长按鼓垫可改名称和音符 · 点右上角切通道 · 长按 Wi-Fi MIDI 可手动填电脑 IP");
+        logText.setText("点鼓垫发声 · 长按鼓垫可改名称和音符 · 点右上角切通道 · Wi-Fi MIDI 自动搜索电脑（长按可手动填 IP）");
         LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         logLp.topMargin = dp(4);
@@ -507,7 +507,7 @@ public class MainActivity extends Activity implements PadView.Listener, MidiOut.
         layoutChip.setBackgroundColor(adjustMode ? 0xFF6A1B9A : 0xFF30303A);
         logText.setText(adjustMode
                 ? "编排模式：长按方块拖动，拖到另一个方块或空位上松手（经过不换），再点「编排」退出"
-                : "点鼓垫发声 · 长按鼓垫可改名称和音符 · 点右上角切通道 · 长按 Wi-Fi MIDI 可手动填电脑 IP");
+                : "点鼓垫发声 · 长按鼓垫可改名称和音符 · 点右上角切通道 · Wi-Fi MIDI 自动搜索电脑（长按可手动填 IP）");
     }
 
     private boolean onDrag(View v, DragEvent ev) {
