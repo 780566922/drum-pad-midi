@@ -9,13 +9,22 @@
 | 方式 | 传输 | 电脑端怎么接 |
 |---|---|---|
 | USB 外设 | 数据线 + 通知栏「USB 用途 → MIDI」 | 即插即用，电脑识别为「一加平板 3 Pro」 |
-| Wi-Fi MIDI | 局域网 UDP（AppleMIDI / RTP-MIDI，RFC 6295） | macOS：音频 MIDI 设置 → 窗口 → MIDI 网络 → 新建会话并勾选「已启用」 |
+| Wi-Fi MIDI | 局域网 UDP（AppleMIDI / RTP-MIDI，RFC 6295） | 运行本仓库 [`bridge/`](bridge/) 里的 Mac 菜单栏转发程序（自带「罗乐松萌-Mac」会话和 CoreMIDI 虚拟端口）；也可用 macOS 音频 MIDI 设置里自建的「MIDI 网络」会话 |
 | 蓝牙 MIDI | BLE GATT 广播/通知（BLE-MIDI 规范） | macOS：音频 MIDI 设置 → 窗口 → 显示 MIDI 工作室 → 双击蓝牙图标扫描连接；Windows 10+ 添加蓝牙设备 |
+
+## 电脑端转发程序（Wi-Fi MIDI 接到 Mac）
+
+Wi‑Fi MIDI 需要电脑端开一个 AppleMIDI 会话。本仓库 [`bridge/`](bridge/) 目录就是配套的 Mac 菜单栏转发程序（开源，GPL-2.0）：
+
+- 发布一个名为 **罗乐松萌-Mac** 的 `_apple-midi._udp` 会话（UDP 5004 控制 / 5005 数据），接受 App 邀请并回心跳；
+- 收到的鼓垫 MIDI 写进 CoreMIDI 虚拟输入源 **「平板鼓垫」**，宿主软件（罗乐松萌、Logic 等）里直接选这个输入即可；
+- 没有窗口，菜单栏显示钢琴键盘图标：看状态/已收到条数、暂停/继续、改会话名和端口、登录自启、日志轮转与清空、卸载、退出；
+- 安装：到 [Releases](../../releases) 下载 `padbridge-macos-v2.0.zip` 解压双击（或 `bridge/build_app.sh` 自行编译）；详见 [bridge/README.md](bridge/README.md)。
 
 ## 下载安装
 
 到 [Releases](../../releases) 页下载 `drum-pad-midi-v*-release.apk`，传到平板点开安装（需允许安装未知来源应用）。
-最低支持 Android 10（API 29）。
+最低支持 Android 10（API 29）。电脑端 Wi‑Fi 转发程序下载 `padbridge-macos-v*.zip`。
 
 > 一加/OPPO 平板如果走 USB MIDI 外设：插线后下拉通知栏，把「USB 用途」切成 MIDI。
 
@@ -83,6 +92,11 @@ app/src/main/java/com/youwei/padmidi/
                     BLE 广播（含设备名），notify 发 [时间戳, 状态, 数据…]
 app/src/main/res/drawable/ic_launcher.xml  图标
 app/src/main/res/raw/{bp,rz,pc}_0..12.ogg  三组鼓音源采样
+bridge/
+  bridge.swift      macOS 菜单栏转发程序源码（AppKit 菜单栏 + CoreMIDI + BSD socket + NetService）
+  AppIcon.icns      菜单栏应用图标
+  build_app.sh      一键编译安装到 ~/Applications/平板MIDI桥.app
+  README.md         转发程序说明（菜单、日志轮转、设置项、卸载）
 ```
 
 ## 自己改
